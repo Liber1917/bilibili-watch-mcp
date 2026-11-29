@@ -1,0 +1,36 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.Liber1917/bilibili-watch-mcp",
+  "description": "Turns Bilibili videos into agent-readable materials: subtitle text (incl. AI subtitles), danmaku, sprite keyframe contact sheets, optional hi-res frames. Login-free fetching rides on yt-dlp; auth can be pulled automatically from a CDP-connected browser session.",
+  "repository": {
+    "url": "https://github.com/Liber1917/bilibili-watch-mcp",
+    "source": "github"
+  },
+  "version": "0.1.0",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "bilibili-watch-mcp",
+      "version": "0.1.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "BILI_SESSDATA",
+          "description": "Optional Bilibili session cookie for AI subtitles and better search success. Preferred alternative: run a debug-enabled Chrome (see README) and the server pulls SESSDATA over CDP automatically.",
+          "isRequired": false,
+          "format": "string",
+          "isSecret": true
+        },
+        {
+          "name": "BILI_WATCH_OUT",
+          "description": "Directory where fetched materials (metadata, subtitles, sprites, frames) are written.",
+          "isRequired": false,
+          "format": "string",
+          "isSecret": false
+        }
+      ]
+    }
+  ]
+}

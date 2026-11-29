@@ -1,3 +1,5 @@
+<!-- mcp-name: io.github.Liber1917/bilibili-watch-mcp -->
+
 # bilibili-watch-mcp
 
 An MCP server that turns Bilibili videos into **agent-readable materials**:
