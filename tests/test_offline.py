@@ -49,3 +49,13 @@ def test_server_registers_two_tools():
 
     tools = asyncio.run(_go())
     assert sorted(tools) == ["search_videos", "watch_video"]
+
+
+def test_compact_srt_merges_one_line_per_minute(tmp_path):
+    p = tmp_path / "a.srt"
+    p.write_text(
+        "1\n00:00:00,100 --> 00:00:01,400\n同一张显卡\n\n"
+        "2\n00:00:01,400 --> 00:00:02,870\n同一个模型\n\n"
+        "3\n00:01:02,000 --> 00:01:03,000\n左边用最朴素的方式跑推理\n",
+        encoding="utf-8")
+    assert core.compact_srt(str(p)) == "[0:00] 同一张显卡同一个模型\n[1:00] 左边用最朴素的方式跑推理"

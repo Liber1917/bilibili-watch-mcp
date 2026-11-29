@@ -36,7 +36,7 @@ MIXIN_TAB = [46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43
 
 _SESSION = None
 _BUVID_OK = False
-_CDP_CACHE = {"value": None, "checked": 0.0}
+_CDP_CACHE = {"value": None, "checked": 0.0, "all_cookies": None, "all_checked": 0.0}
 
 
 def get_sessdata():
@@ -56,41 +56,60 @@ def get_sessdata():
     return _CDP_CACHE["value"]
 
 
-def _sessdata_via_cdp(port=9222, timeout=5):
+def _cdp_all_cookies(port=9222, timeout=5):
+    """CDP 拿浏览器里全部 B站域 cookie(含 bili_jct/DedeUserID/buvid 等完整登录态)。缓存120秒。"""
+    now = time.time()
+    if _CDP_CACHE["all_cookies"] is not None and now - _CDP_CACHE["all_checked"] < 120:
+        return _CDP_CACHE["all_cookies"]
     import urllib.request
+    cookies = []
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version", timeout=timeout) as r:
             ws_url = json.load(r).get("webSocketDebuggerUrl")
-        if not ws_url:
-            return None
+        if ws_url:
+            async def _grab():
+                import websockets
+                async with websockets.connect(ws_url, max_size=None) as ws:
+                    await ws.send(json.dumps({"id": 1, "method": "Storage.getCookies", "params": {}}))
+                    while True:
+                        msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=timeout))
+                        if msg.get("id") == 1:
+                            return msg.get("result", {}).get("cookies", [])
 
-        async def _grab():
-            import websockets
-            async with websockets.connect(ws_url, max_size=None) as ws:
-                await ws.send(json.dumps({"id": 1, "method": "Storage.getCookies", "params": {}}))
-                while True:
-                    msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=timeout))
-                    if msg.get("id") == 1:
-                        return msg.get("result", {}).get("cookies", [])
-
-        cookies = asyncio.run(_grab())
-        for c in cookies:
-            if c.get("name") == "SESSDATA":
-                return c.get("value")
+            allc = asyncio.run(_grab())
+            cookies = [c for c in allc if "bilibili.com" in (c.get("domain") or "")]
     except Exception:
         pass
+    _CDP_CACHE["all_cookies"] = cookies
+    _CDP_CACHE["all_checked"] = now
+    return cookies
+
+
+def _sessdata_via_cdp(port=9222, timeout=5):
+    for c in _cdp_all_cookies(port, timeout):
+        if c.get("name") == "SESSDATA":
+            return c.get("value")
     return None
 
 
 def get_session():
-    """进程级共享 session(复用 cookie, 天然降频)。登录态自动从环境变量或CDP浏览器取。"""
+    """进程级共享 session(复用 cookie, 天然降频)。登录态自动从环境变量或CDP浏览器取。
+
+    CDP 可用时把浏览器里全部 B站域 cookie 灌入(空间/投稿等接口需要完整登录态四件套)。"""
     global _SESSION
     if _SESSION is None:
         _SESSION = requests.Session()
         _SESSION.headers.update(UA)
-    ck = get_sessdata()
-    if ck and _SESSION.cookies.get("SESSDATA", domain=".bilibili.com") != ck:
+    ck = os.environ.get("BILI_SESSDATA", "").strip()
+    if ck:
         _SESSION.cookies.set("SESSDATA", ck, domain=".bilibili.com")
+    else:
+        for c in _cdp_all_cookies():
+            try:
+                _SESSION.cookies.set(c["name"], c.get("value", ""),
+                                     domain=c.get("domain") or ".bilibili.com", path=c.get("path") or "/")
+            except Exception:
+                pass
     return _SESSION
 
 
@@ -369,7 +388,35 @@ def _step_subtitle_direct(bvid, cid, out, sess):
         return []
 
 
-def _step_frames(bvid, out, n_frames):
+def get_meta(bvid):
+    """视频元数据(view 接口, 免登录可用; 旧接口被拦时自动换 wbi 版)。拿不到返回 None。"""
+    sess = get_session()
+    for path in ("x/web-interface/view", "x/web-interface/wbi/view"):
+        try:
+            d = sess.get(f"{API}/{path}", params={"bvid": bvid}, timeout=15).json()
+        except Exception:
+            continue
+        v = d.get("data") if d.get("code") == 0 else None
+        if v:
+            st = v.get("stat") or {}
+            owner = v.get("owner") or {}
+            pub = v.get("pubdate")
+            return {
+                "bvid": v.get("bvid", bvid), "aid": v.get("aid"),
+                "title": v.get("title", ""), "up": owner.get("name", ""),
+                "mid": owner.get("mid"), "duration": int(v.get("duration") or 0),
+                "pubdate": pub,
+                "upload_date": time.strftime("%Y%m%d", time.localtime(pub)) if pub else None,
+                "view": st.get("view"), "like": st.get("like"),
+                "danmaku_count": st.get("danmaku"),
+                "tname": v.get("tname", ""), "desc": v.get("desc") or "",
+                "webpage_url": f"https://www.bilibili.com/video/{bvid}",
+                "thumbnail": v.get("pic"),
+            }
+    return None
+
+
+def _step_frames(bvid, out, n_frames, dur=0):
     ff = ffmpeg_exe()
     if not ff:
         return [], 0
@@ -392,13 +439,6 @@ def _step_frames(bvid, out, n_frames):
                        capture_output=True, timeout=600)
         files = sorted(glob.glob(os.path.join(fdir, "scene_*.jpg")))
         uniform = 0
-        meta = os.path.join(out, "metadata.json")
-        dur = 0
-        if os.path.exists(meta):
-            try:
-                dur = json.load(open(meta, encoding="utf-8")).get("duration") or 0
-            except Exception:
-                pass
         if dur:
             fps = max(n_frames / float(dur), 1 / 600)
             subprocess.run([ff, "-y", "-i", vid,
@@ -416,11 +456,54 @@ def _step_frames(bvid, out, n_frames):
     return files, n
 
 
+_SRT_TS = re.compile(r"(\d+):(\d+):(\d+)[,.](\d+)\s*-->\s*(\d+):(\d+):(\d+)[,.](\d+)")
+
+
+def compact_srt(path, seg_sec=60):
+    """逐句字幕合并成按分钟分段的纯文本，每段开头带时间戳。
+
+    体积约为 srt 原文的四分之一，更适合直接交给模型阅读。"""
+    segs, start, buf = [], None, []
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            line = line.strip()
+            m = _SRT_TS.search(line)
+            if m:
+                if buf and start is not None:
+                    segs.append((start, "".join(buf)))
+                g = m.groups()
+                start = int(g[0]) * 3600 + int(g[1]) * 60 + int(g[2])
+                buf = []
+            elif line and not line.isdigit() and start is not None:
+                buf.append(line)
+    if buf and start is not None:
+        segs.append((start, "".join(buf)))
+    buckets, cur_key, cur = [], None, []
+    for s, text in segs:
+        key = s // seg_sec
+        if key != cur_key and cur:
+            buckets.append((cur_key, "".join(cur)))
+            cur = []
+        cur_key = key
+        cur.append(text)
+    if cur:
+        buckets.append((cur_key, "".join(cur)))
+    return "\n".join(f"[{fmt_ts(k * seg_sec)}] {t}" for k, t in buckets)
+
+
 def _read_subtitles(sub_files, out, max_chars):
+    """内联返回紧凑字幕（每分钟一段、带时间戳），受 max_chars 限制。
+
+    B站常同时提供中文和英文两条 AI 字幕轨，内容重复；中文轨优先，只内联第一条，
+    其余只列出文件名。"""
+    ordered = sorted(sub_files, key=lambda fn: 0 if "zh" in fn else 1)
     parts, used = [], 0
-    for fn in sub_files:
-        text = open(os.path.join(out, fn), encoding="utf-8", errors="replace").read()
-        head = f"--- {fn} ---\n"
+    for i, fn in enumerate(ordered):
+        if i:  # 其余字幕轨不重复内联
+            parts.append(f"--- {fn} (other track, same content; read the file if needed) ---")
+            continue
+        text = compact_srt(os.path.join(out, fn))
+        head = f"--- {fn} (compact, one line per minute) ---\n"
         room = max_chars - used - len(head)
         if room <= 0:
             parts.append(f"--- {fn} --- (omitted, char budget used up)")
@@ -431,7 +514,7 @@ def _read_subtitles(sub_files, out, max_chars):
 
 
 def fetch_materials(video, out_root=None, with_frames=False, max_frames=12,
-                    subtitle_max_chars=30000):
+                    subtitle_max_chars=200000):
     """完整取料流水线。返回结构化 dict(供 MCP 工具渲染文本报告)。"""
     bvid = parse_video_id(video)
     sess = get_session()
@@ -440,21 +523,31 @@ def fetch_materials(video, out_root=None, with_frames=False, max_frames=12,
     os.makedirs(out, exist_ok=True)
 
     info, sub_files = _step_metadata_subtitles(bvid, out)
-    if info:
+    meta = get_meta(bvid)
+    if meta:
+        title = meta["title"] or bvid
+        dur = meta["duration"]
+        up = meta["up"]
+        cover = meta["thumbnail"]
+    elif info:
         title = info.get("title") or bvid
         dur = int(info.get("duration") or 0)
         up = info.get("uploader") or info.get("channel") or ""
         cover = info.get("thumbnail")
     else:
-        d = sess.get(f"{API}/x/web-interface/view", params={"bvid": bvid}, timeout=15).json()
-        if d.get("code") != 0:
-            raise RuntimeError(f"yt-dlp 与直连接口均失败: {d}")
-        v = d["data"]
-        title, dur, up, cover = v["title"], int(v["duration"]), v["owner"]["name"], v["pic"]
-    try:
-        open(os.path.join(out, "cover.jpg"), "wb").write(sess.get(cover, timeout=20).content)
-    except Exception:
-        pass
+        raise RuntimeError(f"yt-dlp 与直连接口均无法获取 {bvid}")
+    meta_out = dict(meta or {})
+    if info:
+        meta_out["yt_duration"] = info.get("duration")
+        meta_out["yt_view_count"] = info.get("view_count")
+        meta_out["yt_like_count"] = info.get("like_count")
+    with open(os.path.join(out, "metadata.json"), "w", encoding="utf-8") as f:
+        json.dump(meta_out, f, ensure_ascii=False, indent=1)
+    if cover:
+        try:
+            open(os.path.join(out, "cover.jpg"), "wb").write(sess.get(cover, timeout=20).content)
+        except Exception:
+            pass
 
     cid = _step_cid(bvid, sess)
     sprites, sprite_total, danmaku_n = [], 0, 0
@@ -470,7 +563,7 @@ def fetch_materials(video, out_root=None, with_frames=False, max_frames=12,
 
     frame_files = []
     if with_frames:
-        frame_files, _ = _step_frames(bvid, out, max_frames)
+        frame_files, _ = _step_frames(bvid, out, max_frames, dur)
 
     sub_text = _read_subtitles(sub_files, out, subtitle_max_chars) if sub_files else ""
     frame_times = []

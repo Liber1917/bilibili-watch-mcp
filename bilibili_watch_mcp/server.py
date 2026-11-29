@@ -66,7 +66,7 @@ def _render(res) -> str:
 
 @server.tool()
 def watch_video(video: str, with_frames: bool = False, max_frames: int = 12,
-                subtitle_max_chars: int = 30000) -> str:
+                subtitle_max_chars: int = 200000) -> str:
     """Fetch materials of a Bilibili video for comprehension: metadata, subtitle text,
     danmaku, sprite keyframe contact sheets, and optional hi-res frames.
 

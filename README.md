@@ -103,8 +103,9 @@ Environment variables:
 
 `watch_video` returns a text report with:
 
-1. **subtitle text inline** — for lecture/slide videos, this alone is usually
-   90% of the content. Read it first.
+1. **subtitle text inline** — compact form: one line per minute with a
+   `[mm:ss]` timestamp, about a quarter of the raw srt size. For lecture/slide
+   videos this alone is usually 90% of the content. Read it first.
 2. **sprite contact sheet paths** — one or a few JPGs, each a 10x10 grid of
    thumbnails evenly covering the whole video. Cell *k* ≈ *k × duration / total
    cells*. Use for coarse time localization.
