@@ -65,6 +65,31 @@ Or `.mcp.json` / `claude_desktop_config.json`:
 }
 ```
 
+## Authentication (AI subtitles & better search)
+
+Two ways to provide the Bilibili session cookie (`SESSDATA`), tried in order:
+
+1. **Automatic — via a debug-enabled browser (recommended).** Since Chrome 136,
+   the default profile cannot be opened with a debugging port, so use a
+   dedicated profile. Start Chrome once, log in to Bilibili in that window;
+   the session persists in the profile:
+
+   ```
+   chrome.exe --user-data-dir="%USERPROFILE%\bili-watch-auth" --remote-debugging-port=9222 https://www.bilibili.com
+   ```
+
+   The server auto-detects `127.0.0.1:9222` and pulls `SESSDATA` over CDP on
+   demand. Cookie values live in memory only — never written to disk, never
+   echoed. If the debug browser is closed, tools fall back to login-free mode
+   (danmaku/sprites/≤1080p still work; AI subtitles don't).
+
+2. **Manual — environment variable.** Set `BILI_SESSDATA` to the cookie value
+   from your browser's DevTools.
+
+Note: yt-dlp cannot fetch Bilibili's AI-generated subtitles even when
+authenticated, so this server additionally pulls them from the player API
+directly (requires login state) and converts them to `.srt`.
+
 Environment variables:
 
 | Var | Meaning |
@@ -104,7 +129,9 @@ Typical flows:
 
 ## 中文说明（简要）
 
-给 agent 用的 B站视频理解 MCP。`search_videos` 免登录搜视频，`watch_video` 一键取字幕全文（直接返回文本）+ 弹幕 + 进度条关键帧拼图（粗定位画面）+ 可选高清抽帧（854px，PPT/代码可读，实操演示类用 `with_frames=True`）。取料底座是 yt-dlp（活跃维护、跟进B站风控），弹幕和拼图走两个免签名接口，不依赖任何已关停的第三方 SDK。AI 字幕需要 `BILI_SESSDATA`（浏览器 Cookie 里取）。仅供个人低频使用，请尊重平台条款。
+给 agent 用的 B站视频理解 MCP。`search_videos` 免登录搜视频，`watch_video` 一键取字幕全文（直接返回文本）+ 弹幕 + 进度条关键帧拼图（粗定位画面）+ 可选高清抽帧（854px，PPT/代码可读，实操演示类用 `with_frames=True`）。取料底座是 yt-dlp（活跃维护、跟进B站风控），弹幕和拼图走两个免签名接口，不依赖任何已关停的第三方 SDK。
+
+登录态（AI字幕/提高搜索成功率）推荐自动方式：开一个带调试端口的专用 Chrome 窗口并登录一次（`chrome.exe --user-data-dir="%USERPROFILE%\bili-watch-auth" --remote-debugging-port=9222 https://www.bilibili.com`），server 会自动经 CDP 取 SESSDATA（只在内存、不落盘）；调试窗口关掉则自动降级为免登录模式。也可手动设 `BILI_SESSDATA` 环境变量。注意 yt-dlp 拿不到 B站 AI 字幕，本工具会登录态直连播放器接口补拉并转成 srt。仅供个人低频使用，请尊重平台条款。
 
 ## License
 

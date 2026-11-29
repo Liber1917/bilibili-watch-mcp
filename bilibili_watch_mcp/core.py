@@ -15,6 +15,7 @@ import re
 import json
 import glob
 import time
+import asyncio
 import hashlib
 import shutil
 import subprocess
@@ -35,17 +36,61 @@ MIXIN_TAB = [46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43
 
 _SESSION = None
 _BUVID_OK = False
+_CDP_CACHE = {"value": None, "checked": 0.0}
+
+
+def get_sessdata():
+    """登录态三级来源: 环境变量 → 调试中的浏览器(CDP, 只取SESSDATA不落盘) → None。
+
+    CDP 路线说明: Chrome 136+ 禁止默认 profile 配调试端口, 需专用 profile:
+      chrome.exe --user-data-dir=<dir> --remote-debugging-port=9222
+    结果缓存60秒, 避免每次调用都探测端口。"""
+    ck = os.environ.get("BILI_SESSDATA", "").strip()
+    if ck:
+        return ck
+    now = time.time()
+    if now - _CDP_CACHE["checked"] < 60:
+        return _CDP_CACHE["value"]
+    _CDP_CACHE["checked"] = now
+    _CDP_CACHE["value"] = _sessdata_via_cdp()
+    return _CDP_CACHE["value"]
+
+
+def _sessdata_via_cdp(port=9222, timeout=5):
+    import urllib.request
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version", timeout=timeout) as r:
+            ws_url = json.load(r).get("webSocketDebuggerUrl")
+        if not ws_url:
+            return None
+
+        async def _grab():
+            import websockets
+            async with websockets.connect(ws_url, max_size=None) as ws:
+                await ws.send(json.dumps({"id": 1, "method": "Storage.getCookies", "params": {}}))
+                while True:
+                    msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=timeout))
+                    if msg.get("id") == 1:
+                        return msg.get("result", {}).get("cookies", [])
+
+        cookies = asyncio.run(_grab())
+        for c in cookies:
+            if c.get("name") == "SESSDATA":
+                return c.get("value")
+    except Exception:
+        pass
+    return None
 
 
 def get_session():
-    """进程级共享 session(复用 cookie, 天然降频)。BILI_SESSDATA 可解锁AI字幕。"""
+    """进程级共享 session(复用 cookie, 天然降频)。登录态自动从环境变量或CDP浏览器取。"""
     global _SESSION
     if _SESSION is None:
         _SESSION = requests.Session()
         _SESSION.headers.update(UA)
-        ck = os.environ.get("BILI_SESSDATA", "").strip()
-        if ck:
-            _SESSION.cookies.set("SESSDATA", ck, domain=".bilibili.com")
+    ck = get_sessdata()
+    if ck and _SESSION.cookies.get("SESSDATA", domain=".bilibili.com") != ck:
+        _SESSION.cookies.set("SESSDATA", ck, domain=".bilibili.com")
     return _SESSION
 
 
@@ -121,7 +166,7 @@ def _ytdlp_cmd(extra):
     ff = ffmpeg_exe()
     if ff:
         cmd += ["--ffmpeg-location", ff]
-    ck = os.environ.get("BILI_SESSDATA", "").strip()
+    ck = get_sessdata()
     if ck:
         cmd += ["--add-headers", f"Cookie: SESSDATA={ck}"]
     cmd += ["--no-warnings", "--socket-timeout", "30"]
@@ -284,6 +329,46 @@ def _step_danmaku(cid, out, sess, cap=6000):
     return fn, len(dan)
 
 
+def _fmt_srt_ts(sec):
+    ms = int(round((float(sec) % 1) * 1000))
+    sec = int(float(sec))
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+
+def _step_subtitle_direct(bvid, cid, out, sess):
+    """yt-dlp 不吐 B站AI字幕(ai-zh); 登录态直连 player/wbi/v2 补拉, 存成 srt。"""
+    if not sess.cookies.get("SESSDATA", domain=".bilibili.com"):
+        return []
+    try:
+        p = _wbi_sign({"bvid": bvid, "cid": cid}, _wbi_keys(sess))
+        pl = sess.get(f"{API}/x/player/wbi/v2", params=p, timeout=15).json()
+        tracks = ((pl.get("data") or {}).get("subtitle") or {}).get("subtitles") or []
+        if not tracks:
+            return []
+        tracks = sorted(tracks, key=lambda t: 0 if "zh" in (t.get("lan") or "") else 1)
+        files = []
+        for i, t in enumerate(tracks[:2]):  # 最多两条(通常 zh + en)
+            url = t.get("subtitle_url") or t.get("json_url") or ""
+            url = ("https:" + url) if url.startswith("//") else url
+            body = sess.get(url, timeout=15).json().get("body") or []
+            if not body:
+                continue
+            lines = []
+            for j, seg in enumerate(body, 1):
+                lines.append(f"{j}")
+                lines.append(f"{_fmt_srt_ts(seg['from'])} --> {_fmt_srt_ts(seg['to'])}")
+                lines.append(seg.get("content", ""))
+                lines.append("")
+            fn = f"subtitle_direct_{t.get('lan', i)}.srt"
+            open(os.path.join(out, fn), "w", encoding="utf-8").write("\n".join(lines))
+            files.append(fn)
+        return files
+    except Exception:
+        return []
+
+
 def _step_frames(bvid, out, n_frames):
     ff = ffmpeg_exe()
     if not ff:
@@ -377,6 +462,11 @@ def fetch_materials(video, out_root=None, with_frames=False, max_frames=12,
         sprites, sprite_total = _step_sprite(bvid, cid, out, sess)
         _step_danmaku(cid, out, sess)
         danmaku_n = len(open(os.path.join(out, "danmaku.txt"), encoding="utf-8").read().splitlines())
+        if not sub_files:  # yt-dlp 拿不到(AI字幕)时直连补拉
+            direct = _step_subtitle_direct(bvid, cid, out, sess)
+            if direct:
+                print(f"[+] direct AI subtitles: {', '.join(direct)}")
+                sub_files = direct
 
     frame_files = []
     if with_frames:

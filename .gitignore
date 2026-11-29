@@ -4,5 +4,4 @@ build/
 dist/
 .venv/
 bili_watch_out/
-*.jpg
-*.mp4
+.chrome-profile/

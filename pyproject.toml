@@ -15,6 +15,7 @@ dependencies = [
     "yt-dlp>=2026.7.4",
     "imageio-ffmpeg>=0.5",
     "mcp>=2.0",
+    "websockets>=13",
 ]
 
 [project.scripts]
