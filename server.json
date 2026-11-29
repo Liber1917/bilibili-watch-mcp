@@ -1,7 +1,7 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.Liber1917/bilibili-watch-mcp",
-  "description": "Turns Bilibili videos into agent-readable materials: subtitle text (incl. AI subtitles), danmaku, sprite keyframe contact sheets, optional hi-res frames. Login-free fetching rides on yt-dlp; auth can be pulled automatically from a CDP-connected browser session.",
+  "description": "Turns Bilibili videos into agent-readable materials: subtitles, danmaku, keyframe sheets, frames.",
   "repository": {
     "url": "https://github.com/Liber1917/bilibili-watch-mcp",
     "source": "github"
