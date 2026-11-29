@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bilibili-watch-mcp"
+version = "0.1.0"
+description = "MCP server that turns Bilibili videos into agent-readable materials: subtitle text, danmaku, keyframe contact sheets, hi-res frames"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+keywords = ["mcp", "bilibili", "yt-dlp", "video-understanding", "agent"]
+dependencies = [
+    "requests>=2.31",
+    "yt-dlp>=2026.7.4",
+    "imageio-ffmpeg>=0.5",
+    "mcp>=2.0",
+]
+
+[project.scripts]
+bilibili-watch-mcp = "bilibili_watch_mcp.server:main"
+
+[tool.setuptools.packages.find]
+include = ["bilibili_watch_mcp*"]
