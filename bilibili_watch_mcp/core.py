@@ -80,7 +80,14 @@ def _ensure_buvid(sess):
 # ---------------------------------------------------------------- 基础工具
 
 def fmt_ts(sec):
-    m, s = divmod(int(sec), 60)
+    # B站搜索接口的 duration 是 "MM:SS"/"HH:MM:SS" 字符串, 其他接口是秒数
+    if isinstance(sec, str) and ":" in sec:
+        return sec
+    try:
+        sec = int(sec)
+    except (TypeError, ValueError):
+        return str(sec)
+    m, s = divmod(sec, 60)
     h, m = divmod(m, 60)
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
 
