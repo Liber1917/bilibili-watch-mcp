@@ -51,11 +51,15 @@ def _render(res) -> str:
             "subtitles: none (set BILI_SESSDATA env for AI subtitles, or the video has no CC)")
     lines.append(f"danmaku: {res['danmaku_n']} comments -> danmaku.txt")
     if res["sprite_files"]:
-        total = res["sprite_total_cells"] or 0
+        total = res.get("sprite_total_cells") or 0
         dur = res["duration"] or 0
-        lines.append(
-            f"sprite contact sheets ({len(res['sprite_files'])} jpg, {total} cells, "
-            f"cell k ~= k*{dur}/{total:.0f}s):")
+        if total:
+            lines.append(
+                f"sprite contact sheets ({len(res['sprite_files'])} jpg, {total} cells, "
+                f"cell k ~= k*{dur}/{total:.0f}s):")
+        else:
+            lines.append(f"sprite contact sheets ({len(res['sprite_files'])} jpg; "
+                         "cell count unknown, look at the sheet to see where frames end):")
         lines += [f"  {p}" for p in res["sprite_files"]]
     if res["frame_files"]:
         lines.append(f"hi-res frames ({len(res['frame_files'])} jpg, 854px):")

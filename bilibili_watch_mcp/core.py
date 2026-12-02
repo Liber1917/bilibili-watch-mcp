@@ -496,7 +496,10 @@ def _step_sprite(bvid, cid, out, sess, max_sheets=6):
                   params={"bvid": bvid, "cid": cid, "index": 1, "ptoken": "",
                           "md5": "", "type": "json2"}, timeout=15).json()
     dt = vs.get("data") or {}
-    imgs, total = dt.get("image") or [], dt.get("img_total") or 0
+    imgs = dt.get("image") or []
+    # 接口已不返回 img_total / index，实际格数只能从图片里数
+    x_len = int(dt.get("img_x_len") or 10)
+    y_len = int(dt.get("img_y_len") or 10)
     got = []
     for i, u in enumerate(imgs[:max_sheets]):
         u = ("https:" + u) if u.startswith("//") else u
@@ -506,7 +509,49 @@ def _step_sprite(bvid, cid, out, sess, max_sheets=6):
             got.append(fn)
         except Exception:
             pass
-    return got, total
+    return got, _count_sprite_cells(got, x_len, y_len)
+
+
+def _sprite_cell_luma(path, x_len, y_len, px=16):
+    """拼图每个格子的平均亮度(0-255)。整张图压成每格 px×px 像素，只取格子中央，
+    免得相邻格子的亮色渗进来。读不出来返回 None。"""
+    ff = ffmpeg_exe()
+    if not ff:
+        return None
+    w, h = x_len * px, y_len * px
+    try:
+        r = subprocess.run([ff, "-v", "error", "-i", path, "-vf", f"scale={w}:{h}:flags=area",
+                            "-f", "rawvideo", "-pix_fmt", "gray", "-"],
+                           capture_output=True, timeout=60)
+    except Exception:
+        return None
+    buf = r.stdout
+    if len(buf) < w * h:
+        return None
+    lo, hi = px // 4, px - px // 4  # 中央一半
+    lumas = []
+    for cy in range(y_len):
+        for cx in range(x_len):
+            s = 0
+            for yy in range(lo, hi):
+                a = (cy * px + yy) * w + cx * px + lo
+                s += sum(buf[a:a + hi - lo])
+            lumas.append(s / float((hi - lo) * (hi - lo)))
+    return lumas
+
+
+def _count_sprite_cells(paths, x_len, y_len, blank_below=8):
+    """数拼图里实际有画面的格数。格子按时间先后排，末尾没画面的格是纯黑的。
+    取最后一个亮度高于 blank_below 的格子，中间的黑屏镜头不会被算丢。数不了返回 None。"""
+    last, per_sheet = 0, x_len * y_len
+    for i, p in enumerate(paths):
+        lumas = _sprite_cell_luma(p, x_len, y_len)
+        if lumas is None:
+            return None
+        for k, v in enumerate(lumas):
+            if v > blank_below:
+                last = i * per_sheet + k + 1
+    return last or None
 
 
 def _step_danmaku(cid, out, sess, cap=6000):
@@ -591,44 +636,69 @@ def get_meta(bvid):
     return None
 
 
+_PTS_TIME = re.compile(r"pts_time:(-?[0-9.]+)")
+
+
+def _uniform_frames(vid, fdir, interval, ff=None):
+    """均匀取样: 每隔 interval 秒, 取该时刻起的第一帧。
+    返回 (文件列表, 每一帧在视频里的真实秒数)。秒数从 ffmpeg 的 showinfo 读, 不靠公式推。"""
+    ff = ff or ffmpeg_exe()
+    for old in glob.glob(os.path.join(fdir, "uniform_*.jpg")):
+        os.remove(old)  # 上一次抽的帧不清掉, 时间会对不上
+    r = subprocess.run([ff, "-y", "-i", vid,
+                        "-vf", "select='isnan(prev_selected_t)+gte(t-prev_selected_t,"
+                               f"{interval:.6f})',scale=854:-2,showinfo",
+                        "-fps_mode", "vfr", os.path.join(fdir, "uniform_%03d.jpg")],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace",
+                       timeout=600)
+    times = [float(x) for x in _PTS_TIME.findall(r.stderr)]
+    return sorted(glob.glob(os.path.join(fdir, "uniform_*.jpg"))), times
+
+
+def _scene_frames(vid, fdir, n_frames, ff=None, gap=0.0):
+    """镜头切换处各取一帧, 最多 n_frames 张, 两次取样至少隔 gap 秒
+    (不然长视频的额度会全花在片头)。返回 (文件列表, 每一帧的真实秒数)。"""
+    ff = ff or ffmpeg_exe()
+    for old in glob.glob(os.path.join(fdir, "scene_*.jpg")):
+        os.remove(old)
+    r = subprocess.run([ff, "-y", "-i", vid,
+                        "-vf", "select='gt(scene,0.35)*(isnan(prev_selected_t)"
+                               f"+gte(t-prev_selected_t,{gap:.6f}))',scale=854:-2,showinfo",
+                        "-frames:v", str(n_frames), "-fps_mode", "vfr",
+                        os.path.join(fdir, "scene_%03d.jpg")],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace",
+                       timeout=600)
+    times = [float(x) for x in _PTS_TIME.findall(r.stderr)]
+    return sorted(glob.glob(os.path.join(fdir, "scene_*.jpg"))), times
+
+
 def _step_frames(bvid, out, n_frames, dur=0):
     ff = ffmpeg_exe()
     if not ff:
-        return [], 0
+        return [], []
     cmd = _ytdlp_cmd(["-f", "worstvideo[ext=mp4]/worstvideo/worst",
                       "-o", os.path.join(out, "_tmp_video.%(ext)s"), "--no-part",
                       f"https://www.bilibili.com/video/{bvid}"])
     subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     hits = glob.glob(os.path.join(out, "_tmp_video.*"))
     if not hits:
-        return [], 0
+        return [], []
     vid = hits[0]
     fdir = os.path.join(out, "frames")
     os.makedirs(fdir, exist_ok=True)
-    files = []
+    files, times = [], []
     try:
-        subprocess.run([ff, "-y", "-i", vid,
-                        "-vf", "select='gt(scene,0.35)',scale=854:-2",
-                        "-frames:v", str(n_frames), "-vsync", "vfr",
-                        os.path.join(fdir, "scene_%03d.jpg")],
-                       capture_output=True, timeout=600)
-        files = sorted(glob.glob(os.path.join(fdir, "scene_*.jpg")))
-        uniform = 0
+        interval = min(max(dur / float(n_frames), 1.0), 600.0) if dur else 0.0
+        files, times = _scene_frames(vid, fdir, n_frames, ff, gap=interval)
         if dur:
-            fps = max(n_frames / float(dur), 1 / 600)
-            subprocess.run([ff, "-y", "-i", vid,
-                            "-vf", f"fps={fps:.6f},scale=854:-2",
-                            os.path.join(fdir, "uniform_%03d.jpg")],
-                           capture_output=True, timeout=600)
-            uniform = sorted(glob.glob(os.path.join(fdir, "uniform_*.jpg")))
-            files = uniform + files
-        n = len(files)
+            uniform, utimes = _uniform_frames(vid, fdir, interval, ff)
+            files, times = uniform + files, utimes + times
     finally:
         try:
             os.remove(vid)
         except OSError:
             pass
-    return files, n
+    return files, times
 
 
 _SRT_TS = re.compile(r"(\d+):(\d+):(\d+)[,.](\d+)\s*-->\s*(\d+):(\d+):(\d+)[,.](\d+)")
@@ -688,6 +758,12 @@ def _read_subtitles(sub_files, out, max_chars):
     return "\n".join(parts)
 
 
+def _uniform_frame_sec(i, n, dur):
+    """均匀帧时间的兜底估算(秒): 第 i 帧落在第 i 个取样区间的中点。正常情况下
+    时间直接从 ffmpeg 读(见 _uniform_frames), 这里只在读不到时用。"""
+    return (i - 0.5) * dur / n
+
+
 def fetch_materials(video, out_root=None, with_frames=False, max_frames=12,
                     subtitle_max_chars=200000):
     """完整取料流水线。返回结构化 dict(供 MCP 工具渲染文本报告)。"""
@@ -736,21 +812,24 @@ def fetch_materials(video, out_root=None, with_frames=False, max_frames=12,
                 print(f"[+] direct AI subtitles: {', '.join(direct)}")
                 sub_files = direct
 
-    frame_files = []
+    frame_files, frame_secs = [], []
     if with_frames:
-        frame_files, _ = _step_frames(bvid, out, max_frames, dur)
+        frame_files, frame_secs = _step_frames(bvid, out, max_frames, dur)
 
     sub_text = _read_subtitles(sub_files, out, subtitle_max_chars) if sub_files else ""
     frame_times = []
     if frame_files and dur:
         n_uni = len([f for f in frame_files if "uniform" in os.path.basename(f)])
-        for f in frame_files:
+        for k, f in enumerate(frame_files):
             b = os.path.basename(f)
-            if b.startswith("uniform_"):
-                i = int(re.search(r"(\d+)", b).group(1))
-                frame_times.append(f"{b} ≈ {fmt_ts((i + 0.5) * dur / (n_uni + 1))}")
+            t = frame_secs[k] if k < len(frame_secs) else None
+            if b.startswith("uniform_"):  # 均匀帧排在前面, 后面是镜头切换帧
+                if t is None:
+                    t = _uniform_frame_sec(k + 1, n_uni, dur)
+                frame_times.append(f"{b} ≈ {fmt_ts(t)}")
             else:
-                frame_times.append(f"{b} (scene cut)")
+                frame_times.append(f"{b} @ {fmt_ts(t)} (scene cut)" if t is not None
+                                   else f"{b} (scene cut)")
 
     return {
         "bvid": bvid, "title": title, "up": up, "duration": dur,
