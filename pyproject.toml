@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bilibili-watch-mcp"
-version = "0.2.0"
+version = "0.2.2"
 description = "MCP server that turns Bilibili videos into agent-readable materials: subtitle text, danmaku, keyframe contact sheets, hi-res frames"
 readme = "README.md"
 requires-python = ">=3.10"
