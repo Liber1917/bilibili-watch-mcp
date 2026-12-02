@@ -192,6 +192,181 @@ def _ytdlp_cmd(extra):
     return cmd
 
 
+# ---------------------------------------------------------------- UP 主投稿列表
+# 直连投稿接口会被拦（服务端直连 403，翻页 412）。这里改为让带调试端口的浏览器自己打开
+# 空间页，脚本只读页面上渲染出来的视频卡片，像人工一样一页一页往后翻。
+# 每页之间停几秒；页面要求验证或翻页后不再变化时立即停止，不做任何绕过。
+
+_JS_READ_CARDS = r"""(() => {
+    const out = [];
+    for (const c of document.querySelectorAll('.upload-video-card, .bili-video-card')) {
+        const a = c.querySelector('a[href*="/video/BV"]');
+        if (!a) continue;
+        const m = (a.getAttribute('href') || '').match(/BV[0-9A-Za-z]{10}/);
+        if (!m) continue;
+        const t = c.querySelector('.bili-video-card__info--tit') || c.querySelector('a[title]');
+        const items = [...c.querySelectorAll('.bili-video-card__stats--item')].map(x => (x.innerText || '').trim());
+        const dur = c.querySelector('.bili-video-card__stats__duration, .bili-video-card__stats__duration-inside');
+        const date = c.querySelector('.bili-video-card__info--date');
+        out.push({
+            bvid: m[0],
+            title: ((t && (t.getAttribute('title') || t.textContent)) || '').trim(),
+            play: items[0] || '', danmaku: items[1] || '',
+            length: dur ? (dur.innerText || '').trim() : '',
+            date: date ? (date.innerText || '').trim() : '',
+            text: (c.innerText || '').replace(/\s+/g, ' ').slice(0, 120),
+        });
+    }
+    const mm = (document.body.innerText || '').match(/视频\s*([\d.]+万?)\s*图文/);
+    return JSON.stringify({total: mm ? mm[1] : null, cards: out});
+})()"""
+
+_JS_CLICK_NEXT = r"""(() => {
+    const flat = [...document.querySelectorAll('button, a, li, span')];
+    window.scrollTo(0, document.body.scrollHeight);
+    const btns = flat.filter(e => e.children.length === 0 && /下一页/.test(e.textContent || '')
+                            && e.offsetParent !== null);
+    const btn = btns[0];
+    if (!btn) return 'no-next-button';
+    const holder = btn.closest('button') || btn;
+    if (holder.disabled || /disabled/.test(String(holder.className))) return 'next-disabled';
+    holder.click();
+    return 'clicked';
+})()"""
+
+_JS_COUNT = ("document.querySelectorAll('.upload-video-card a[href*=\"/video/BV\"], "
+              ".bili-video-card a[href*=\"/video/BV\"]').length")
+
+_JS_HEAD_BV = ("(document.querySelector('.upload-video-card a[href*=\"/video/BV\"], "
+                ".bili-video-card a[href*=\"/video/BV\"]')?.getAttribute('href') || '')"
+                ".match(/BV[0-9A-Za-z]{10}/)?.[0] || ''")
+
+
+def _count(s):
+    """「8132」「1.2万」转成整数；认不出返回 None。"""
+    s = (s or "").strip()
+    m = re.match(r"([\d.]+)(万)?", s)
+    if not m:
+        return None
+    return int(float(m.group(1)) * (10000 if m.group(2) else 1))
+
+
+def _seconds(s):
+    """「07:17」「1:02:03」转成秒；认不出返回 None。"""
+    parts = (s or "").strip().split(":")
+    if not all(p.isdigit() for p in parts) or not 1 <= len(parts) <= 3:
+        return None
+    secs = 0
+    for p in parts:
+        secs = secs * 60 + int(p)
+    return secs
+
+
+def _clean_card(card):
+    """把页面卡片整理成统一字段；选择器没取到的，从卡片文本里回退解析。"""
+    title = card.get("title") or ""
+    play, length = _count(card.get("play")), _seconds(card.get("length"))
+    if not title or play is None or length is None:
+        lines = [x.strip() for x in card.get("text", "").split(" ") if x.strip()]
+        for i, ln in enumerate(lines):
+            if length is None and re.fullmatch(r"\d{1,2}:\d{2}(?::\d{2})?", ln):
+                length = _seconds(ln)
+                if play is None and i >= 2 and re.fullmatch(r"[\d.]+万?", lines[i - 2]):
+                    play = _count(lines[i - 2])
+        if not title:
+            long = [x for x in lines if len(x) >= 6 and not re.fullmatch(r"[\d.:万-]+", x)]
+            title = max(long, key=len) if long else ""
+    return {"bvid": card["bvid"], "title": title, "play": play, "length": length,
+            "date": card.get("date", "")}
+
+
+async def _grab_space(mid, max_pages, port, pause):
+    import urllib.request
+    import websockets
+    space_url = f"https://space.bilibili.com/{mid}/upload/video"
+    # 新开一个标签页；Chrome 要求用 PUT
+    req = urllib.request.Request(f"http://127.0.0.1:{port}/json/new?{space_url}", method="PUT")
+    with urllib.request.urlopen(req, timeout=15) as r:
+        tab = json.load(r)
+    videos, order, total_raw, stopped = {}, [], None, None
+    async with websockets.connect(tab["webSocketDebuggerUrl"], max_size=None) as ws:
+        seq = 0
+
+        async def ev(expression):
+            nonlocal seq
+            seq += 1
+            await ws.send(json.dumps({"id": seq, "method": "Runtime.evaluate",
+                                      "params": {"expression": expression, "returnByValue": True}}))
+            while True:
+                msg = json.loads(await asyncio.wait_for(ws.recv(), 30))
+                if msg.get("id") == seq:
+                    return (msg.get("result") or {}).get("result", {}).get("value")
+
+        async def read_cards():
+            nonlocal total_raw
+            data = json.loads(await ev(_JS_READ_CARDS) or "{}")
+            added = 0
+            for c in data.get("cards") or []:
+                if c["bvid"] not in videos:
+                    videos[c["bvid"]] = _clean_card(c)
+                    order.append(c["bvid"])
+                    added += 1
+            total_raw = data.get("total") or total_raw
+            return added
+
+        n, t0 = 0, time.time()
+        while True:  # 等首屏卡片出现
+            n = int(await ev(_JS_COUNT) or 0)
+            if n or time.time() - t0 > 40:
+                break
+            await asyncio.sleep(1.5)
+        if not n:
+            text = await ev("(document.body.innerText || '').replace(/\\s+/g, ' ').slice(0, 300)") or ""
+            return {"mid": str(mid), "total": None, "videos": [],
+                    "stopped": "页面没有加载出视频卡片：" + text[:120]}
+        await read_cards()
+        clicks = 0
+        while clicks < max_pages:
+            if total_raw and _count(total_raw) and len(order) >= _count(total_raw):
+                break
+            before_head = await ev(_JS_HEAD_BV)
+            action = await ev(_JS_CLICK_NEXT)
+            if action != "clicked":
+                stopped = None if action == "next-disabled" else f"翻页动作：{action}"
+                break
+            clicks += 1
+            t0 = time.time()
+            while time.time() - t0 < 25:  # 等当前页的第一张卡片换成新的
+                await asyncio.sleep(1.5)
+                if await ev(_JS_HEAD_BV) != before_head:
+                    break
+            await asyncio.sleep(1.0)  # 等整页渲染完
+            if not await read_cards():
+                stopped = "翻页后没有新的卡片"
+                break
+            await asyncio.sleep(pause)
+    return {"mid": str(mid), "total": _count(total_raw) if total_raw else None,
+            "videos": [videos[b] for b in order], "stopped": stopped}
+
+
+def list_creator_videos(mid, max_pages=60, port=None, pause=5.0):
+    """列出一位 UP 主的全部投稿：BV 号、标题、播放量、时长。按发布时间从新到旧。
+
+    需要带调试端口的浏览器开着（见 README 的 Authentication 一节）。
+    每翻一页停 pause 秒，所以几百个视频要一两分钟。页面要求验证或翻页停滞时停止，
+    在返回的 stopped 里说明原因。返回 dict：mid、total、videos、stopped。
+    """
+    import urllib.request
+    port = port or int(os.environ.get("BILI_CDP_PORT") or 9222)
+    try:
+        urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version", timeout=5)
+    except Exception:
+        raise RuntimeError(
+            f"带调试端口的浏览器没有开着（端口 {port}）。"
+            "启动方法见 README 的 Authentication 一节：用专用 profile 启动 Chrome 并加 --remote-debugging-port")
+    return asyncio.run(_grab_space(str(mid).strip(), max_pages, port, pause))
+
+
 # ---------------------------------------------------------------- 搜索
 # 搜索是 B站风控重点: 匿名请求常返回空列表(code=0 但 result=[])或 412, 间歇性放行。
 # 因此实现两级降级: ① 直连 WBI 接口 → ② yt-dlp bilisearch(仅拿视频链接) + view 接口补详情。
