@@ -22,3 +22,5 @@ jobs:
         run: pytest tests/ -v
       - name: Validate server.json
         run: python -c "import json; json.load(open('server.json', encoding='utf-8')); print('server.json valid')"
+      - name: Version numbers are consistent
+        run: python check_version.py
